@@ -105,26 +105,28 @@ function toggleTheme() {
   } catch {}
 })();
 
-async function pollAiHealth(showFeedback = false) {
+async function pollAiHealth() {
+  const pill = document.getElementById('gpu-status');
   const dot = document.getElementById('gpu-dot');
   const label = document.getElementById('gpu-label');
   if (!dot || !label) return;
+  label.textContent = 'Local AI · checking';
   try {
     const res = await fetch('/api/health/ai');
     const data = await res.json();
     if (data && data.ok) {
       dot.className = 'status-dot dot-online';
       label.textContent = 'Local AI · online';
+      if (pill) pill.title = `Model: ${data.model || 'local'} (click to refresh)`;
     } else {
       dot.className = 'status-dot dot-offline';
       label.textContent = 'Local AI · offline';
+      if (pill) pill.title = `Offline (${data?.model || 'local'}) — click to refresh`;
     }
   } catch {
     dot.className = 'status-dot dot-offline';
     label.textContent = 'Local AI · offline';
-  }
-  if (showFeedback) {
-    window.alert(`Status: ${label.textContent}`);
+    if (pill) pill.title = 'Local AI offline — click to refresh';
   }
 }
 
@@ -142,13 +144,17 @@ function getAllTickets() {
   return [...kanbanState.unprocessed, ...kanbanState.triaged, ...kanbanState.resolved];
 }
 
+function isInjectionFlagged(t) {
+  return t.injection_flag === true || t.injection_flag === 1;
+}
+
 function getQueueTickets() {
   if (activeQueue === 'unprocessed') return kanbanState.unprocessed;
   if (activeQueue === 'resolved') return kanbanState.resolved;
   if (activeQueue === 'injection') {
-    return getAllTickets().filter((t) => t.injection_flag === true || t.injection_flag === 1);
+    return getAllTickets().filter(isInjectionFlagged);
   }
-  return kanbanState.triaged;
+  return kanbanState.triaged.filter((t) => !isInjectionFlagged(t));
 }
 
 function getQueueLabel() {
@@ -178,9 +184,10 @@ function render(data) {
     window.kanbanTicketsMap[t.ticket_id] = t;
   });
 
-  const flaggedCount = getAllTickets().filter((t) => t.injection_flag === true || t.injection_flag === 1).length;
+  const flaggedCount = getAllTickets().filter(isInjectionFlagged).length;
+  const activeCount = kanbanState.triaged.filter((t) => !isInjectionFlagged(t)).length;
   document.getElementById('cnt-unprocessed').textContent = kanbanState.unprocessed.length;
-  document.getElementById('cnt-triaged').textContent = kanbanState.triaged.length;
+  document.getElementById('cnt-triaged').textContent = activeCount;
   document.getElementById('cnt-injection').textContent = flaggedCount;
   document.getElementById('cnt-resolved').textContent = kanbanState.resolved.length;
 
@@ -221,38 +228,42 @@ function renderTable() {
   }
 
   if (!rows.length) {
-    tbody.innerHTML = `<tr class="empty-row"><td colspan="7">No tickets in ${escapeHtml(getQueueLabel().toLowerCase())}.</td></tr>`;
+    tbody.innerHTML = `<tr class="empty-row"><td colspan="6">No tickets in ${escapeHtml(getQueueLabel().toLowerCase())}.</td></tr>`;
     return;
   }
 
   tbody.innerHTML = rows.map((t) => {
-    const isFlagged = t.injection_flag === true || t.injection_flag === 1;
+    const isFlagged = isInjectionFlagged(t);
     const isOffline = t.processed_via === 'offline_fallback';
+    const isUnprocessed = t.status === 'UNPROCESSED';
     const isSelected = t.ticket_id === selectedTicketId;
-    const priority = t.priority || (t.status === 'UNPROCESSED' ? 'Medium' : 'Low');
+    const isPinned = t.is_working === 1 && t.status === 'TRIAGED';
+    const priority = t.priority || 'Low';
     const sla = getSLAInfo(t.created_at, priority);
 
-    let statusHtml = escapeHtml(t.status === 'UNPROCESSED' ? 'Unprocessed' : (t.status === 'RESOLVED' ? 'Resolved' : 'Triaged'));
+    let statusHtml = escapeHtml(isUnprocessed ? 'Unprocessed' : (t.status === 'RESOLVED' ? 'Resolved' : 'Triaged'));
     if (isFlagged) {
       statusHtml = '<span class="flag-text">Injection flag</span>';
-    } else if (isOffline && t.status === 'UNPROCESSED') {
+    } else if (isOffline && isUnprocessed) {
       statusHtml = '<span class="offline-text">AI offline</span>';
     }
 
+    const priorityHtml = isUnprocessed
+      ? '<span class="sla-neutral">—</span>'
+      : `<span class="priority-cell"><span class="priority-dot ${priorityDotClass(priority)}"></span><span>${escapeHtml(priority)}</span></span>`;
+
+    const slaCellClass = (isUnprocessed || t.status === 'RESOLVED') ? 'sla-neutral' : sla.class;
+    const slaCellText = isUnprocessed ? '—' : (t.status === 'RESOLVED' ? 'Done' : escapeHtml(sla.text));
+    const pinHtml = isPinned ? '<span class="pin-tag">Pinned</span>' : '';
+
     return `
       <tr class="ticket-row ${isSelected ? 'selected' : ''} ${isFlagged ? 'flagged' : ''}" onclick="selectTicket('${escapeHtml(t.ticket_id)}')">
-        <td class="col-check" onclick="event.stopPropagation()"><input type="checkbox" aria-label="Select ${escapeHtml(t.ticket_id)}"></td>
-        <td class="col-priority">
-          <span class="priority-cell">
-            <span class="priority-dot ${priorityDotClass(priority)}"></span>
-            <span>${escapeHtml(priority)}</span>
-          </span>
-        </td>
+        <td class="col-priority">${priorityHtml}</td>
         <td class="col-id mono cell-id">${escapeHtml(t.ticket_id)}</td>
-        <td class="col-summary"><div class="cell-summary">${escapeHtml(t.summary || t.subject)}</div></td>
+        <td class="col-summary"><div class="cell-summary">${pinHtml}${escapeHtml(t.summary || t.subject)}</div></td>
         <td class="col-category cell-category">${escapeHtml(t.category || '—')}</td>
         <td class="col-status cell-status">${statusHtml}</td>
-        <td class="col-sla ${t.status === 'RESOLVED' ? 'sla-neutral' : sla.class}" data-sla-created="${t.created_at || 0}" data-sla-priority="${escapeHtml(priority)}" data-sla-status="${escapeHtml(t.status)}">${t.status === 'RESOLVED' ? 'Done' : escapeHtml(sla.text)}</td>
+        <td class="col-sla ${slaCellClass}" data-sla-created="${t.created_at || 0}" data-sla-priority="${escapeHtml(priority)}" data-sla-status="${escapeHtml(t.status)}">${slaCellText}</td>
       </tr>
     `;
   }).join('');
@@ -271,31 +282,35 @@ async function renderDetail(t, reloadMessages = false) {
   document.getElementById('detail-empty').style.display = 'none';
   document.getElementById('detail-content').style.display = 'flex';
 
+  const isUnprocessed = t.status === 'UNPROCESSED';
+  const isFlagged = isInjectionFlagged(t);
   const priority = t.priority || 'Medium';
   const sla = getSLAInfo(t.created_at, priority);
-  const isFlagged = t.injection_flag === true || t.injection_flag === 1;
 
   document.getElementById('d-id').textContent = t.ticket_id;
   document.getElementById('d-title').textContent = t.summary || t.subject;
-  document.getElementById('d-meta').textContent = t.status === 'RESOLVED'
-    ? `${priority} · Resolved · Created ${formatCreatedAgo(t.created_at)}`
-    : `${priority} · SLA ${sla.text} · Created ${formatCreatedAgo(t.created_at)}`;
+  if (isUnprocessed) {
+    document.getElementById('d-meta').textContent = `Unprocessed · Created ${formatCreatedAgo(t.created_at)}`;
+  } else if (t.status === 'RESOLVED') {
+    document.getElementById('d-meta').textContent = `${priority} · Resolved · Created ${formatCreatedAgo(t.created_at)}`;
+  } else {
+    document.getElementById('d-meta').textContent = `${priority} · SLA ${sla.text} · Created ${formatCreatedAgo(t.created_at)}`;
+  }
 
   const btnWork = document.getElementById('btn-d-work');
   const btnTriage = document.getElementById('btn-d-triage');
   const btnResolve = document.getElementById('btn-d-resolve');
-  const btnRegen = document.getElementById('btn-regen-draft');
 
-  btnWork.style.display = t.status === 'TRIAGED' ? 'inline-flex' : 'none';
+  btnWork.style.display = (t.status === 'TRIAGED' && !isFlagged) ? 'inline-flex' : 'none';
   btnWork.textContent = t.is_working === 1 ? 'Pinned' : 'Pin';
-  btnTriage.style.display = t.status === 'UNPROCESSED' ? 'inline-flex' : 'none';
+  btnTriage.style.display = isUnprocessed ? 'inline-flex' : 'none';
   btnTriage.disabled = isTriaging;
   btnTriage.textContent = (isTriaging && activeTriagingTicketId === t.ticket_id) ? 'Triaging...' : 'Triage ticket';
   btnResolve.style.display = t.status === 'TRIAGED' ? 'inline-flex' : 'none';
-  btnRegen.style.display = t.status === 'UNPROCESSED' ? 'inline-flex' : 'none';
 
   document.getElementById('d-injection-banner').style.display = isFlagged ? 'block' : 'none';
-  document.getElementById('d-draft-section').style.display = isFlagged ? 'none' : 'block';
+  document.getElementById('d-draft-section').style.display = (isFlagged || isUnprocessed) ? 'none' : 'block';
+  document.getElementById('d-triage-section').style.display = isUnprocessed ? 'none' : 'block';
   document.getElementById('d-draft-status').textContent = '';
 
   const modelParts = [];
@@ -308,13 +323,13 @@ async function renderDetail(t, reloadMessages = false) {
   const conf = typeof t.confidence_score === 'number' && t.confidence_score > 0
     ? Math.round(t.confidence_score <= 1 ? t.confidence_score * 100 : t.confidence_score)
     : null;
-  document.getElementById('d-confidence-text').textContent = conf !== null ? `${conf}% confidence` : '—';
-  const track = document.getElementById('d-confidence-track');
+  const confWrap = document.getElementById('d-confidence-wrap');
   if (conf !== null) {
-    track.style.display = 'block';
+    confWrap.style.display = 'block';
+    document.getElementById('d-confidence-text').textContent = `${conf}%`;
     document.getElementById('d-confidence-fill').style.width = `${Math.min(100, conf)}%`;
   } else {
-    track.style.display = 'none';
+    confWrap.style.display = 'none';
   }
 
   const remWrap = document.getElementById('d-remediation-wrap');
@@ -349,16 +364,35 @@ async function renderDetail(t, reloadMessages = false) {
   document.getElementById('d-intake-text').textContent = t.body || 'No description provided.';
 
   if (reloadMessages) {
+    setOriginalIntakeOpen(isUnprocessed || isFlagged);
     await loadTicketMessages(t.ticket_id, isFlagged);
   }
 }
 
-function toggleOriginalIntake() {
+function setOriginalIntakeOpen(open) {
   const body = document.getElementById('d-intake-body');
   const chev = document.getElementById('intake-chevron');
   const btn = document.getElementById('btn-intake-toggle');
-  const isOpen = body.style.display === 'block';
-  body.style.display = isOpen ? 'none' : 'block';
+  body.style.display = open ? 'block' : 'none';
+  chev.classList.toggle('open', open);
+  btn.setAttribute('aria-expanded', String(open));
+}
+
+function toggleOriginalIntake() {
+  const isOpen = document.getElementById('d-intake-body').style.display === 'block';
+  setOriginalIntakeOpen(!isOpen);
+}
+
+function closeMobileDetail() {
+  document.getElementById('detail-pane').classList.remove('mobile-open');
+}
+
+function toggleDevTools() {
+  const menu = document.getElementById('dev-tools-menu');
+  const chev = document.getElementById('dev-chevron');
+  const btn = document.getElementById('btn-dev-toggle');
+  const isOpen = menu.style.display === 'flex';
+  menu.style.display = isOpen ? 'none' : 'flex';
   chev.classList.toggle('open', !isOpen);
   btn.setAttribute('aria-expanded', String(!isOpen));
 }
@@ -610,10 +644,17 @@ async function clearActiveQueue() {
     unprocessed: 'UNPROCESSED',
     active: 'TRIAGED',
     resolved: 'RESOLVED',
-    injection: 'TRIAGED',
+    injection: 'INJECTION',
+  };
+  const labelMap = {
+    unprocessed: 'unprocessed',
+    active: 'triaged',
+    resolved: 'resolved',
+    injection: 'injection-flagged',
   };
   const statusName = statusMap[activeQueue] || 'TRIAGED';
-  if (!window.confirm(`Clear all ${statusName.toLowerCase()} tickets?`)) return;
+  const label = labelMap[activeQueue] || statusName.toLowerCase();
+  if (!window.confirm(`Clear all ${label} tickets?`)) return;
   const token = getAdminToken();
   if (!token) return;
   try {
@@ -662,6 +703,26 @@ async function loadInjectionTestTicket() {
     setQueue('unprocessed');
   } catch (err) {
     console.error('Failed to load injection test ticket:', err);
+  }
+}
+
+async function rebuildKbIndex() {
+  const token = getAdminToken();
+  if (!token) return;
+  try {
+    const res = await fetch('/api/kb/rebuild', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (res.status === 401) {
+      adminToken = '';
+      window.alert('Invalid admin password.');
+      return;
+    }
+    const data = await res.json();
+    _stopTriageUi(`KB index rebuilt (${data.chunks || 0} chunks).`);
+  } catch (err) {
+    console.error('Rebuild KB failed:', err);
   }
 }
 
@@ -774,7 +835,7 @@ function closeNewModal() { document.getElementById('modal-new').classList.remove
 setInterval(() => {
   document.querySelectorAll('[data-sla-created]').forEach((el) => {
     const status = el.getAttribute('data-sla-status');
-    if (status === 'RESOLVED') return;
+    if (status === 'RESOLVED' || status === 'UNPROCESSED') return;
     const createdAt = parseInt(el.getAttribute('data-sla-created'), 10);
     const pri = el.getAttribute('data-sla-priority');
     if (createdAt) {

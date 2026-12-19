@@ -412,12 +412,11 @@ body {
   padding-right: 20px;
 }
 
-.ticket-table thead th.col-check {
-  width: 40px;
+.ticket-table thead th.col-priority {
   padding-left: 20px;
 }
 
-.col-priority { width: 108px; }
+.col-priority { width: 118px; }
 .col-id { width: 112px; }
 .col-summary { width: auto; }
 .col-category { width: 120px; }
@@ -451,8 +450,20 @@ body {
   vertical-align: middle;
 }
 
-.ticket-row td.col-check {
+.ticket-row td.col-priority {
   padding-left: 20px;
+}
+
+.pin-tag {
+  display: inline-block;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--accent);
+  background: var(--accent-tint);
+  border-radius: 4px;
+  padding: 1px 6px;
+  margin-right: 6px;
+  vertical-align: middle;
 }
 
 .ticket-row td.col-sla {
@@ -979,7 +990,32 @@ body {
   border-radius: 3px;
 }
 
+.nav-group-footer {
+  margin-top: auto;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+
+.dev-toggle {
+  color: var(--text-dim);
+  font-size: 13px;
+}
+
+.dev-tools-menu {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-left: 4px;
+}
+
+.mobile-close-btn {
+  display: none;
+}
+
 @media (max-width: 1120px) {
+  .mobile-close-btn {
+    display: inline-flex;
+  }
   .workspace {
     grid-template-columns: 200px minmax(0, 1fr);
   }

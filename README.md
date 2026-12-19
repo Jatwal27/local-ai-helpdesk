@@ -1,22 +1,23 @@
 # Help Desk v2 (`local-ai-helpdesk`)
 
 ## 1. What It Is
-A minimal, single-operator ITIL help desk board built with FastAPI, SQLite, vanilla HTML/CSS/JS, FastMCP, and the official OpenAI Python SDK pointed at a local LM Studio server. It queues inbound tickets, runs sequential local AI triage with read-only public KB retrieval, flags prompt-injection attempts, drafts replies for manual copy/send, and keeps an internal audit log.
+A minimal, single-operator ITIL help desk workspace built with FastAPI, SQLite, vanilla HTML/CSS/JS, ChromaDB (CPU ONNX embeddings), FastMCP, and the official OpenAI Python SDK pointed at a local LM Studio server. It queues inbound tickets, runs single-ticket local AI triage with semantic KB retrieval, screens prompt-injection attempts, drafts replies for manual copy/send, and logs activity in SQLite.
 
 ## 2. How It Works
-- Tickets enter **Unprocessed Inbound** (`status = 'UNPROCESSED'`) with UUID-based `TCK-<HEX>` IDs.
-- Clicking **AI Triage Queue** processes tickets **one at a time** (`_triage_lock` prevents duplicate GPU jobs).
-- Before any KB read or LLM call, `ai_service.py` strips HTML/control characters, truncates bodies to 4,000 characters, and screens for prompt injection.
-  - **Injection match**: skips MCP reads, leaves `draft_reply` empty, sets `injection_flag=True`, and logs `injection_flagged`.
-  - **Clean ticket**: retrieves snippets from `kb/public/` via `mcp_server.py` (never `kb/restricted/`), wraps ticket data in `<ticket_data>...</ticket_data>`, and requests strict `json_schema` output matching `TicketResult`.
-  - **Offline/error**: keeps `status = 'UNPROCESSED'` with `processed_via = 'offline_fallback'` so the ticket stays retryable on the next batch.
-- Operators open **Details** to copy/edit the **Draft Email Reply**, log **Mark Sent** (`reply_marked_sent` in `audit_logs`), or append **Internal Tech Notes**.
+- Tickets enter **Unprocessed** (`status = 'UNPROCESSED'`) with UUID-based `TCK-<HEX>` IDs.
+- Clicking **Triage ticket** (or **Triage all**, which loops one by one) calls `POST /api/tickets/{ticket_id}/triage` behind a non-blocking lock (`_triage_lock`) so only 1 GPU job runs at a time.
+- Before any KB retrieval or LLM call, `ai_service.py` strips HTML/control characters, truncates bodies to 4,000 characters, and runs a fast injection pre-screen:
+  - **Injection match**: skips RAG retrieval, leaves `draft_reply` empty, sets `injection_flag=True`, and logs `injection_flagged`.
+  - **Clean ticket**: retrieves semantic excerpts from `kb/sops/` and `kb/manuals/` via `rag_service.py` (ChromaDB + `all-MiniLM-L6-v2` on CPU, strictly excluding `kb/restricted/`), wraps ticket data in `<ticket_data>...</ticket_data>`, and requests strict `json_schema` output matching `TicketResult`.
+  - **Offline/timeout**: keeps `status = 'UNPROCESSED'` with `processed_via = 'offline_fallback'` so the ticket stays retryable.
+- Operators inspect triaged tickets in the detail pane, edit/copy the **Draft reply**, click **Mark sent** (logs `reply_marked_sent` in `audit_logs`), or append **Internal notes**.
+- After editing or adding runbooks/PDFs in `kb/sops/` or `kb/manuals/`, click **Dev tools → Rebuild KB index** (`POST /api/kb/rebuild`, admin-protected).
 
-![Kanban Board Screenshot](docs/screenshot-board.png)
-*Placeholder: Kanban board showing Unprocessed, Active Service Desk, Resolved, and GPU status dot.*
+![Workspace Screenshot](docs/screenshot-board.png)
+*Placeholder: Three-pane help desk workspace showing queues, ticket table, and live triage progress.*
 
 ![Ticket Detail Screenshot](docs/screenshot-detail.png)
-*Placeholder: Ticket detail modal showing Draft Email Reply, MCP citation pills, and Internal Tech Notes.*
+*Placeholder: Ticket detail pane showing Draft reply, AI triage summary, KB citations, and Internal notes.*
 
 ## 3. Local Setup
 1. Install dependencies:
@@ -24,22 +25,28 @@ A minimal, single-operator ITIL help desk board built with FastAPI, SQLite, vani
    pip install -r requirements.txt
    ```
 2. Copy `.env.example` to `.env` and fill in your values:
-   - `LM_LINK_URL` (e.g. `http://localhost:1234/v1`)
+   - `LM_LINK_URL` (e.g. `http://localhost:1234/v1` locally, or `http://host.docker.internal:1234/v1` / your Tailscale IP from Docker)
    - `LM_MODEL_NAME` (e.g. `google/gemma-4-12b-qat`)
    - `LM_API_TOKEN` (default `lm-studio`)
-   - `ADMIN_PASSWORD` (required for `/api/column/{status}/clear` and `/api/audit-logs`)
-   - `MCP_ALLOWED_DIR=kb/public`
+   - `ADMIN_PASSWORD` (required for queue clears, `/api/audit-logs`, and `/api/kb/rebuild`)
+   - `MCP_ALLOWED_DIR=kb/sops`
 3. In **LM Studio**, load your model and configure:
-   - **Enable Thinking**: **Off** (keeps structured JSON concise and avoids hitting `max_tokens=800`).
+   - **Enable Thinking**: **Off** (keeps structured JSON concise within `max_tokens=800`).
    - **Parallel Slots (`n_slots`)**: **1** (matches sequential triage on 12GB VRAM / 16GB RAM).
 4. Start the server:
    ```bash
    uvicorn app:app --reload
    ```
-5. Open `http://127.0.0.1:8000`. The header GPU status dot polls `/api/health/ai` every 60s (click it to refresh immediately).
+5. Open `http://127.0.0.1:8000`. The topbar status pill polls `/api/health/ai` every 60s (click it to refresh manually).
+6. Run tests:
+   ```bash
+   python -m unittest discover -s tests -v
+   ```
 
 ## 4. Scope Tradeoffs
-- **Single-operator Tailscale-only tool**: No user registration, RBAC, or wildcard CORS. `ADMIN_PASSWORD` Bearer auth gates destructive column clears and `/api/audit-logs`.
-- **Outbound SMTP deferred**: There is no customer portal or two-way chat. Operators copy the draft reply and click **Mark Sent**, which records `reply_marked_sent` in `audit_logs` without claiming email was sent.
-- **In-process KB calls + FastMCP server**: Web triage imports `mcp_server.py`'s path-scoped `search_docs` and `get_sop` functions directly in-process to avoid extra local RPC overhead, while `mcp_server.py` also exposes those same read-only tools over FastMCP for external MCP clients.
-- **Fresh local stack only**: No React, Vite, Postgres, Redis, Celery, or Alembic. SQLite runs locally (or on `/data/tickets.db` in Docker).
+- **Single-operator Tailscale-only tool**: No user registration, RBAC, or wildcard CORS. `ADMIN_PASSWORD` Bearer auth gates destructive clears, `/api/audit-logs`, and `/api/kb/rebuild`.
+- **Outbound SMTP deferred**: There is no customer portal or two-way chat. Operators copy the draft reply and click **Mark sent**, which records `reply_marked_sent` in `audit_logs` without claiming email was sent.
+- **Prompt-injection defense boundaries**: The regex check in `ai_service.py` is only a fast first-pass filter for obvious payloads—reworded injections can bypass it. The real enforcement boundary is isolating untrusted text inside `<ticket_data>` XML delimiters, keeping the KB strictly read-only/non-restricted, and overwriting `ticket_id`, `cited_docs`, `injection_flag`, and `processed_via` server-side.
+- **Self-reported confidence**: `confidence_score` is generated by the LLM itself rather than calibrated statistically; treat it as a rough signal, not a probability.
+- **RAG vs. FastMCP**: Web triage retrieves chunks via ChromaDB (`rag_service.py`) over `kb/sops/` and `kb/manuals/` (never `kb/restricted/`), while `mcp_server.py` exposes read-only `search_docs` and `get_sop` scoped to `MCP_ALLOWED_DIR` (`kb/sops`) for external MCP clients.
+- **Docker persistence**: `Dockerfile` mounts `/data` for both `tickets.db` and `chroma_db/`. On first container startup, ChromaDB downloads the `all-MiniLM-L6-v2` ONNX weights (~79 MB) once, and `LM_LINK_URL` must point to the host/Tailscale IP rather than `localhost`.

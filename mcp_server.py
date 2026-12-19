@@ -10,7 +10,10 @@ mcp = FastMCP("helpdesk-kb")
 
 
 def _allowed_root() -> Path:
-    return Path(os.getenv("MCP_ALLOWED_DIR", "kb/public")).resolve()
+    configured = Path(os.getenv("MCP_ALLOWED_DIR", "kb/sops")).resolve()
+    if configured.exists():
+        return configured
+    return Path("kb/sops").resolve()
 
 
 def _resolve_safe_path(doc_id: str) -> Path:

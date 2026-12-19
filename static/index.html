@@ -172,47 +172,6 @@
         </div>
 
         <div class="nav-group">
-          <div class="nav-group-label">Tools</div>
-          <button type="button" class="nav-item" onclick="generateSampleData()">
-            <span class="nav-item-left">
-              <svg
-                width="16"
-                height="16"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="1.75"
-              >
-                <path d="M12 5v14M5 12h14" />
-              </svg>
-              <span>Load demo tickets</span>
-            </span>
-          </button>
-          <button
-            type="button"
-            class="nav-item"
-            onclick="loadInjectionTestTicket()"
-          >
-            <span class="nav-item-left">
-              <svg
-                width="16"
-                height="16"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="1.75"
-              >
-                <path d="M12 9v4M12 17h.01" />
-                <path
-                  d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"
-                />
-              </svg>
-              <span>Test injection ticket</span>
-            </span>
-          </button>
-        </div>
-
-        <div class="nav-group">
           <div class="nav-group-label">System</div>
           <button type="button" class="nav-item" onclick="openAuditModal()">
             <span class="nav-item-left">
@@ -229,7 +188,7 @@
               <span>Activity log</span>
             </span>
           </button>
-          <button type="button" class="nav-item" onclick="pollAiHealth(true)">
+          <button type="button" class="nav-item" onclick="pollAiHealth()">
             <span class="nav-item-left">
               <svg
                 width="16"
@@ -241,7 +200,7 @@
               >
                 <polyline points="22 12 18 12 15 21 9 3 6 12 2 12" />
               </svg>
-              <span>System health</span>
+              <span>Refresh AI health</span>
             </span>
           </button>
           <button type="button" class="nav-item" onclick="clearActiveQueue()">
@@ -260,6 +219,98 @@
               <span>Clear current queue</span>
             </span>
           </button>
+        </div>
+
+        <div class="nav-group nav-group-footer">
+          <button
+            type="button"
+            class="nav-item dev-toggle"
+            id="btn-dev-toggle"
+            onclick="toggleDevTools()"
+            aria-expanded="false"
+          >
+            <span class="nav-item-left">
+              <svg
+                width="15"
+                height="15"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.75"
+              >
+                <polyline points="16 18 22 12 16 6" />
+                <polyline points="8 6 2 12 8 18" />
+              </svg>
+              <span>Dev tools</span>
+            </span>
+            <svg
+              class="chevron"
+              id="dev-chevron"
+              width="14"
+              height="14"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.8"
+            >
+              <polyline points="6 9 12 15 18 9" />
+            </svg>
+          </button>
+          <div id="dev-tools-menu" class="dev-tools-menu" style="display: none">
+            <button type="button" class="nav-item" onclick="generateSampleData()">
+              <span class="nav-item-left">
+                <svg
+                  width="15"
+                  height="15"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.75"
+                >
+                  <path d="M12 5v14M5 12h14" />
+                </svg>
+                <span>Load demo tickets</span>
+              </span>
+            </button>
+            <button
+              type="button"
+              class="nav-item"
+              onclick="loadInjectionTestTicket()"
+            >
+              <span class="nav-item-left">
+                <svg
+                  width="15"
+                  height="15"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.75"
+                >
+                  <path d="M12 9v4M12 17h.01" />
+                  <path
+                    d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"
+                  />
+                </svg>
+                <span>Test injection ticket</span>
+              </span>
+            </button>
+            <button type="button" class="nav-item" onclick="rebuildKbIndex()">
+              <span class="nav-item-left">
+                <svg
+                  width="15"
+                  height="15"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.75"
+                >
+                  <polyline points="23 4 23 10 17 10" />
+                  <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10" />
+                </svg>
+                <span>Rebuild KB index</span>
+              </span>
+            </button>
+          </div>
         </div>
       </aside>
 
@@ -294,9 +345,6 @@
           <table class="ticket-table">
             <thead>
               <tr>
-                <th class="col-check">
-                  <input type="checkbox" aria-label="Select all" disabled />
-                </th>
                 <th class="col-priority">Priority</th>
                 <th class="col-id">ID</th>
                 <th class="col-summary">Summary</th>
@@ -349,6 +397,14 @@
                 >
                   Resolve ticket
                 </button>
+                <button
+                  type="button"
+                  class="icon-btn mobile-close-btn"
+                  onclick="closeMobileDetail()"
+                  aria-label="Close detail pane"
+                >
+                  &times;
+                </button>
               </div>
             </div>
             <h3 class="detail-title" id="d-title"></h3>
@@ -391,15 +447,6 @@
                 <button
                   type="button"
                   class="btn btn-secondary"
-                  id="btn-regen-draft"
-                  onclick="triageFromDetail()"
-                  style="display: none"
-                >
-                  Regenerate
-                </button>
-                <button
-                  type="button"
-                  class="btn btn-secondary"
                   id="btn-mark-sent"
                   onclick="markDraftSent()"
                 >
@@ -409,7 +456,7 @@
             </section>
 
             <!-- AI triage section -->
-            <section class="detail-section">
+            <section class="detail-section" id="d-triage-section">
               <div class="section-head">
                 <span class="section-label">AI triage</span>
                 <span class="section-meta mono" id="d-model-caption"></span>
@@ -419,14 +466,10 @@
                   <div class="field-label">Category</div>
                   <div class="field-value" id="d-category">—</div>
                 </div>
-                <div>
+                <div id="d-confidence-wrap" style="display: none">
                   <div class="field-label">Confidence</div>
                   <div class="field-value" id="d-confidence-text">—</div>
-                  <div
-                    class="confidence-track"
-                    id="d-confidence-track"
-                    style="display: none"
-                  >
+                  <div class="confidence-track" id="d-confidence-track">
                     <div class="confidence-fill" id="d-confidence-fill"></div>
                   </div>
                 </div>
