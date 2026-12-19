@@ -1,0 +1,661 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Help Desk</title>
+    <link rel="stylesheet" href="/static/styles.css" />
+  </head>
+
+  <body>
+    <!-- Top Bar (56px) -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <span class="wordmark">Help Desk</span>
+        <button
+          type="button"
+          class="ai-status"
+          id="gpu-status"
+          onclick="pollAiHealth()"
+          title="Click to refresh local AI status"
+        >
+          <span class="status-dot dot-offline" id="gpu-dot"></span>
+          <span id="gpu-label">Local AI · checking</span>
+        </button>
+      </div>
+      <div class="topbar-right">
+        <button
+          type="button"
+          class="icon-btn"
+          id="btn-theme-toggle"
+          onclick="toggleTheme()"
+          title="Toggle light/dark theme"
+          aria-label="Toggle theme"
+        >
+          <svg
+            width="16"
+            height="16"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.8"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          >
+            <circle cx="12" cy="12" r="4"></circle>
+            <path
+              d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"
+            ></path>
+          </svg>
+        </button>
+        <button type="button" class="btn btn-primary" onclick="openNewModal()">
+          New Ticket
+        </button>
+        <div class="avatar" title="Operator">JS</div>
+      </div>
+    </header>
+
+    <!-- Triage Progress Strip (only visible while triaging) -->
+    <div
+      id="triage-status-bar"
+      class="triage-status-bar"
+      style="display: none"
+      aria-live="polite"
+    >
+      <div class="triage-status-row">
+        <span id="triage-status-text" class="triage-status-text"></span>
+        <span id="triage-status-timer" class="mono triage-status-timer"></span>
+      </div>
+      <div class="progress-track">
+        <div
+          id="triage-status-fill"
+          class="progress-fill progress-indeterminate"
+        ></div>
+      </div>
+    </div>
+
+    <!-- Main Three-Column Workspace -->
+    <div class="workspace" id="workspace">
+      <!-- Left Sidebar (232px) -->
+      <aside class="sidebar">
+        <div class="nav-group">
+          <div class="nav-group-label">Queues</div>
+          <button
+            type="button"
+            class="nav-item"
+            data-queue="unprocessed"
+            onclick="setQueue('unprocessed')"
+          >
+            <span class="nav-item-left">
+              <svg
+                width="16"
+                height="16"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.75"
+              >
+                <rect x="3" y="5" width="18" height="14" rx="2" />
+                <path d="M3 10h18" />
+              </svg>
+              <span>Unprocessed</span>
+            </span>
+            <span class="nav-count" id="cnt-unprocessed">0</span>
+          </button>
+          <button
+            type="button"
+            class="nav-item active"
+            data-queue="active"
+            onclick="setQueue('active')"
+          >
+            <span class="nav-item-left">
+              <svg
+                width="16"
+                height="16"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.75"
+              >
+                <rect x="3" y="4" width="18" height="16" rx="2" />
+                <path d="M7 9h10M7 13h6" />
+              </svg>
+              <span>Active</span>
+            </span>
+            <span class="nav-count" id="cnt-triaged">0</span>
+          </button>
+          <button
+            type="button"
+            class="nav-item"
+            data-queue="injection"
+            onclick="setQueue('injection')"
+          >
+            <span class="nav-item-left">
+              <svg
+                width="16"
+                height="16"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.75"
+              >
+                <path
+                  d="M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z"
+                />
+                <line x1="4" y1="22" x2="4" y2="15" />
+              </svg>
+              <span>Injection flagged</span>
+            </span>
+            <span class="nav-count" id="cnt-injection">0</span>
+          </button>
+          <button
+            type="button"
+            class="nav-item"
+            data-queue="resolved"
+            onclick="setQueue('resolved')"
+          >
+            <span class="nav-item-left">
+              <svg
+                width="16"
+                height="16"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.75"
+              >
+                <polyline points="20 6 9 17 4 12" />
+              </svg>
+              <span>Resolved</span>
+            </span>
+            <span class="nav-count" id="cnt-resolved">0</span>
+          </button>
+        </div>
+
+        <div class="nav-group">
+          <div class="nav-group-label">Tools</div>
+          <button type="button" class="nav-item" onclick="generateSampleData()">
+            <span class="nav-item-left">
+              <svg
+                width="16"
+                height="16"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.75"
+              >
+                <path d="M12 5v14M5 12h14" />
+              </svg>
+              <span>Load demo tickets</span>
+            </span>
+          </button>
+          <button
+            type="button"
+            class="nav-item"
+            onclick="loadInjectionTestTicket()"
+          >
+            <span class="nav-item-left">
+              <svg
+                width="16"
+                height="16"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.75"
+              >
+                <path d="M12 9v4M12 17h.01" />
+                <path
+                  d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"
+                />
+              </svg>
+              <span>Test injection ticket</span>
+            </span>
+          </button>
+        </div>
+
+        <div class="nav-group">
+          <div class="nav-group-label">System</div>
+          <button type="button" class="nav-item" onclick="openAuditModal()">
+            <span class="nav-item-left">
+              <svg
+                width="16"
+                height="16"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.75"
+              >
+                <path d="M4 6h16M4 12h16M4 18h10" />
+              </svg>
+              <span>Activity log</span>
+            </span>
+          </button>
+          <button type="button" class="nav-item" onclick="pollAiHealth(true)">
+            <span class="nav-item-left">
+              <svg
+                width="16"
+                height="16"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.75"
+              >
+                <polyline points="22 12 18 12 15 21 9 3 6 12 2 12" />
+              </svg>
+              <span>System health</span>
+            </span>
+          </button>
+          <button type="button" class="nav-item" onclick="clearActiveQueue()">
+            <span class="nav-item-left">
+              <svg
+                width="16"
+                height="16"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.75"
+              >
+                <polyline points="3 6 5 6 21 6" />
+                <path d="M19 6l-1 14H6L5 6" />
+              </svg>
+              <span>Clear current queue</span>
+            </span>
+          </button>
+        </div>
+      </aside>
+
+      <!-- Center Ticket Table -->
+      <main class="table-pane">
+        <div class="table-toolbar">
+          <div class="toolbar-title-group">
+            <h2 id="queue-title">Active</h2>
+            <span class="toolbar-subtitle" id="queue-subtitle">0 tickets</span>
+          </div>
+          <div class="toolbar-actions">
+            <input
+              type="search"
+              id="inp-filter"
+              class="filter-input"
+              placeholder="Filter tickets..."
+              oninput="renderTable()"
+            />
+            <button
+              type="button"
+              class="btn btn-secondary"
+              id="btn-triage"
+              onclick="triageAllUnprocessed()"
+              style="display: none"
+            >
+              Triage all
+            </button>
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table class="ticket-table">
+            <thead>
+              <tr>
+                <th class="col-check">
+                  <input type="checkbox" aria-label="Select all" disabled />
+                </th>
+                <th class="col-priority">Priority</th>
+                <th class="col-id">ID</th>
+                <th class="col-summary">Summary</th>
+                <th class="col-category">Category</th>
+                <th class="col-status">Status</th>
+                <th class="col-sla">SLA</th>
+              </tr>
+            </thead>
+            <tbody id="ticket-tbody"></tbody>
+          </table>
+        </div>
+      </main>
+
+      <!-- Right Detail Panel -->
+      <aside class="detail-pane" id="detail-pane">
+        <div class="detail-empty" id="detail-empty">
+          Select a ticket to inspect its triage details, draft reply, and
+          internal notes.
+        </div>
+        <div class="detail-content" id="detail-content" style="display: none">
+          <!-- Sticky Header -->
+          <div class="detail-header">
+            <div class="detail-header-top">
+              <span class="mono detail-id" id="d-id"></span>
+              <div class="detail-header-actions">
+                <button
+                  type="button"
+                  class="btn btn-secondary"
+                  id="btn-d-work"
+                  onclick="toggleWorkFromDetail()"
+                  style="display: none"
+                >
+                  Pin
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-primary"
+                  id="btn-d-triage"
+                  onclick="triageFromDetail()"
+                  style="display: none"
+                >
+                  Triage ticket
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-primary"
+                  id="btn-d-resolve"
+                  onclick="promptResolveFromDetail()"
+                  style="display: none"
+                >
+                  Resolve ticket
+                </button>
+              </div>
+            </div>
+            <h3 class="detail-title" id="d-title"></h3>
+            <div class="detail-meta" id="d-meta"></div>
+          </div>
+
+          <div class="detail-scroll">
+            <!-- Injection warning (shown only when flagged) -->
+            <div
+              id="d-injection-banner"
+              class="injection-banner"
+              style="display: none"
+            >
+              Prompt injection detected. AI draft generation and KB document
+              reads were blocked. Review the original intake manually before
+              responding.
+            </div>
+
+            <!-- Draft reply section -->
+            <section class="detail-section" id="d-draft-section">
+              <div class="section-head">
+                <span class="section-label">Draft reply</span>
+                <span class="section-meta" id="d-draft-status"></span>
+              </div>
+              <textarea
+                id="inp-ai-draft"
+                class="draft-textarea"
+                rows="5"
+                placeholder="No AI draft available for this ticket."
+              ></textarea>
+              <div class="draft-btn-row">
+                <button
+                  type="button"
+                  class="btn btn-secondary"
+                  id="btn-copy-draft"
+                  onclick="copyDraftReply()"
+                >
+                  Copy reply
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-secondary"
+                  id="btn-regen-draft"
+                  onclick="triageFromDetail()"
+                  style="display: none"
+                >
+                  Regenerate
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-secondary"
+                  id="btn-mark-sent"
+                  onclick="markDraftSent()"
+                >
+                  Mark sent
+                </button>
+              </div>
+            </section>
+
+            <!-- AI triage section -->
+            <section class="detail-section">
+              <div class="section-head">
+                <span class="section-label">AI triage</span>
+                <span class="section-meta mono" id="d-model-caption"></span>
+              </div>
+              <div class="triage-meta-grid">
+                <div>
+                  <div class="field-label">Category</div>
+                  <div class="field-value" id="d-category">—</div>
+                </div>
+                <div>
+                  <div class="field-label">Confidence</div>
+                  <div class="field-value" id="d-confidence-text">—</div>
+                  <div
+                    class="confidence-track"
+                    id="d-confidence-track"
+                    style="display: none"
+                  >
+                    <div class="confidence-fill" id="d-confidence-fill"></div>
+                  </div>
+                </div>
+              </div>
+              <div
+                class="field-block"
+                id="d-remediation-wrap"
+                style="display: none"
+              >
+                <div class="field-label">Remediation</div>
+                <div class="field-prose" id="d-remediation"></div>
+              </div>
+              <div
+                class="field-block"
+                id="d-resolution-wrap"
+                style="display: none"
+              >
+                <div class="field-label">Resolution notes</div>
+                <div class="field-prose" id="d-resolution"></div>
+              </div>
+              <div
+                class="field-block"
+                id="d-citations-wrap"
+                style="display: none"
+              >
+                <div class="field-label">Citations</div>
+                <div class="citations-row" id="d-citations"></div>
+              </div>
+            </section>
+
+            <!-- Collapsible Original intake section -->
+            <section class="detail-section">
+              <button
+                type="button"
+                class="collapse-toggle"
+                id="btn-intake-toggle"
+                onclick="toggleOriginalIntake()"
+                aria-expanded="false"
+              >
+                <span class="section-label">Original intake</span>
+                <svg
+                  class="chevron"
+                  id="intake-chevron"
+                  width="16"
+                  height="16"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.8"
+                >
+                  <polyline points="6 9 12 15 18 9" />
+                </svg>
+              </button>
+              <div id="d-intake-body" class="intake-body" style="display: none">
+                <div class="intake-meta" id="d-intake-meta"></div>
+                <div class="intake-subject" id="d-intake-subject"></div>
+                <div class="intake-text" id="d-intake-text"></div>
+              </div>
+            </section>
+
+            <!-- Internal notes section -->
+            <section class="detail-section detail-section-last">
+              <div class="section-head">
+                <span class="section-label">Internal notes</span>
+                <span class="section-meta">Technician only</span>
+              </div>
+              <div id="d-notes-list" class="notes-list"></div>
+              <form onsubmit="submitInternalNote(event)" class="note-form">
+                <input
+                  type="text"
+                  id="inp-note-body"
+                  class="note-input"
+                  placeholder="Add internal note..."
+                  required
+                />
+                <button type="submit" class="btn btn-secondary">Add</button>
+              </form>
+            </section>
+          </div>
+        </div>
+      </aside>
+    </div>
+
+    <!-- New Ticket Modal -->
+    <div class="modal-backdrop" id="modal-new">
+      <div class="modal-content">
+        <div class="modal-head">
+          <h3>New ticket</h3>
+          <button
+            type="button"
+            class="icon-btn"
+            onclick="closeNewModal()"
+            aria-label="Close"
+          >
+            &times;
+          </button>
+        </div>
+        <form onsubmit="submitNewTicket(event)">
+          <div class="form-group">
+            <label class="form-label" for="inp-email">Requested by email</label>
+            <input
+              type="email"
+              id="inp-email"
+              class="form-control"
+              placeholder="user@company.com"
+              required
+            />
+          </div>
+          <div class="form-group">
+            <label class="form-label" for="inp-subject">Subject</label>
+            <input
+              type="text"
+              id="inp-subject"
+              class="form-control"
+              placeholder="Short issue summary"
+              required
+            />
+          </div>
+          <div class="form-group">
+            <label class="form-label" for="inp-body">Description</label>
+            <textarea
+              id="inp-body"
+              class="form-control"
+              rows="4"
+              placeholder="Ticket details..."
+              required
+            ></textarea>
+          </div>
+          <div class="modal-actions">
+            <button
+              type="button"
+              class="btn btn-secondary"
+              onclick="closeNewModal()"
+            >
+              Cancel
+            </button>
+            <button type="submit" class="btn btn-primary">Add ticket</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- Resolve Ticket Modal -->
+    <div class="modal-backdrop" id="modal-resolve">
+      <div class="modal-content">
+        <div class="modal-head">
+          <h3 id="resolve-modal-title">Resolve ticket</h3>
+          <button
+            type="button"
+            class="icon-btn"
+            onclick="closeResolveModal()"
+            aria-label="Close"
+          >
+            &times;
+          </button>
+        </div>
+        <form onsubmit="confirmResolveTicket(event)">
+          <div class="form-group">
+            <label class="form-label" for="inp-resolution"
+              >Resolution notes</label
+            >
+            <textarea
+              id="inp-resolution"
+              class="form-control"
+              rows="4"
+              placeholder="Describe the fix or steps taken..."
+              required
+            ></textarea>
+          </div>
+          <div class="modal-actions">
+            <button
+              type="button"
+              class="btn btn-secondary"
+              onclick="closeResolveModal()"
+            >
+              Cancel
+            </button>
+            <button type="submit" class="btn btn-primary">
+              Confirm resolution
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- Audit Log Modal -->
+    <div class="modal-backdrop" id="modal-audit">
+      <div class="modal-content modal-wide">
+        <div class="modal-head">
+          <h3>Activity log</h3>
+          <div class="modal-head-actions">
+            <button
+              type="button"
+              class="btn btn-secondary"
+              onclick="refreshAuditLogs()"
+            >
+              Refresh
+            </button>
+            <button
+              type="button"
+              class="icon-btn"
+              onclick="closeAuditModal()"
+              aria-label="Close"
+            >
+              &times;
+            </button>
+          </div>
+        </div>
+        <div
+          id="audit-status"
+          class="section-meta"
+          style="margin-bottom: 10px"
+        ></div>
+        <div class="audit-table-wrap">
+          <table class="audit-table">
+            <thead>
+              <tr>
+                <th>Time</th>
+                <th>Action</th>
+                <th>Ticket</th>
+                <th>Details</th>
+              </tr>
+            </thead>
+            <tbody id="audit-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <script src="/static/app.js"></script>
+  </body>
+</html>

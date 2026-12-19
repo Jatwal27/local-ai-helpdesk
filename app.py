@@ -119,86 +119,125 @@ async def create_ticket(ticket: TicketInput):
     )
 
 
-@app.post("/api/triage-batch")
-def triage_batch():
+def _triage_single_ticket(ticket_id: str) -> dict:
     if not _triage_lock.acquire(blocking=False):
-        return fetch_kanban_state()
+        raise HTTPException(status_code=409, detail="Triage already in progress.")
 
     try:
         with get_db() as conn:
-            rows = conn.execute(
-                "SELECT ticket_id, subject, body FROM tickets WHERE status = 'UNPROCESSED' ORDER BY created_at ASC"
-            ).fetchall()
-            unprocessed = [dict(r) for r in rows]
+            row = conn.execute(
+                "SELECT ticket_id, subject, body, status FROM tickets WHERE ticket_id = ?",
+                (ticket_id,),
+            ).fetchone()
 
-        if not unprocessed:
-            return fetch_kanban_state()
+        if not row:
+            raise HTTPException(status_code=404, detail="Ticket not found.")
+        if row["status"] != "UNPROCESSED":
+            raise HTTPException(status_code=409, detail="Ticket is already triaged or resolved.")
 
-        for ticket in unprocessed:
-            ticket_id = ticket["ticket_id"]
-            # Re-check status before processing so duplicate triggers stay idempotent.
+        ticket = {"ticket_id": row["ticket_id"], "subject": row["subject"], "body": row["body"]}
+        res = triage_ticket(ticket)
+
+        if res.get("processed_via") == "offline_fallback":
+            # Keep ticket UNPROCESSED so it stays retryable on the next triage attempt.
             with get_db() as conn:
-                current = conn.execute(
-                    "SELECT status FROM tickets WHERE ticket_id = ?",
-                    (ticket_id,),
-                ).fetchone()
-            if not current or current["status"] != "UNPROCESSED":
-                continue
+                conn.execute(
+                    """
+                    UPDATE tickets
+                    SET status = 'UNPROCESSED',
+                        model_name = ?,
+                        prompt_version = ?,
+                        processed_via = ?
+                    WHERE ticket_id = ?
+                    """,
+                    (
+                        res.get("model_name"),
+                        res.get("prompt_version"),
+                        res.get("processed_via"),
+                        ticket_id,
+                    ),
+                )
+            _log_audit(
+                "ai_triage_offline",
+                ticket_id,
+                {
+                    "processed_via": res.get("processed_via"),
+                    "model_name": res.get("model_name"),
+                    "prompt_version": res.get("prompt_version"),
+                },
+            )
+            return {
+                "ticket_id": ticket_id,
+                "status": "UNPROCESSED",
+                "processed_via": "offline_fallback",
+                "result": res,
+                "kanban": fetch_kanban_state(),
+            }
 
-            res = triage_ticket(ticket)
-            update_ticket_triage(
+        update_ticket_triage(
+            ticket_id=ticket_id,
+            category=res["category"],
+            priority=res["priority"],
+            summary=res["summary"],
+            recommended_action=res["recommended_action"],
+            model_name=res.get("model_name"),
+            prompt_version=res.get("prompt_version"),
+            confidence_score=res.get("confidence_score"),
+            cited_docs=res.get("cited_docs", []),
+            injection_flag=bool(res.get("injection_flag", False)),
+            processed_via=res.get("processed_via"),
+        )
+
+        draft = (res.get("draft_reply") or "").strip()
+        if draft and not res.get("injection_flag"):
+            _insert_message(
                 ticket_id=ticket_id,
-                category=res["category"],
-                priority=res["priority"],
-                summary=res["summary"],
-                recommended_action=res["recommended_action"],
-                model_name=res.get("model_name"),
-                prompt_version=res.get("prompt_version"),
-                confidence_score=res.get("confidence_score"),
-                cited_docs=res.get("cited_docs", []),
-                injection_flag=bool(res.get("injection_flag", False)),
-                processed_via=res.get("processed_via"),
+                sender_role="ai_assistant",
+                body=draft,
+                is_internal_note=False,
+                is_ai_draft=True,
             )
 
-            draft = (res.get("draft_reply") or "").strip()
-            if draft:
-                _insert_message(
-                    ticket_id=ticket_id,
-                    sender_role="ai_assistant",
-                    body=draft,
-                    is_internal_note=False,
-                    is_ai_draft=True,
-                )
+        if res.get("cited_docs"):
+            _log_audit("mcp_read", ticket_id, {"cited_docs": res["cited_docs"]})
 
-            if res.get("cited_docs"):
-                _log_audit("mcp_read", ticket_id, {"cited_docs": res["cited_docs"]})
+        if res.get("injection_flag"):
+            _log_audit(
+                "injection_flagged",
+                ticket_id,
+                {
+                    "processed_via": res.get("processed_via"),
+                    "model_name": res.get("model_name"),
+                    "prompt_version": res.get("prompt_version"),
+                },
+            )
+        else:
+            _log_audit(
+                "ai_triage_completed",
+                ticket_id,
+                {
+                    "processed_via": res.get("processed_via"),
+                    "model_name": res.get("model_name"),
+                    "prompt_version": res.get("prompt_version"),
+                    "category": res.get("category"),
+                    "priority": res.get("priority"),
+                },
+            )
 
-            if res.get("injection_flag"):
-                _log_audit(
-                    "injection_flagged",
-                    ticket_id,
-                    {
-                        "processed_via": res.get("processed_via"),
-                        "model_name": res.get("model_name"),
-                        "prompt_version": res.get("prompt_version"),
-                    },
-                )
-            else:
-                _log_audit(
-                    "ai_triage_completed",
-                    ticket_id,
-                    {
-                        "processed_via": res.get("processed_via"),
-                        "model_name": res.get("model_name"),
-                        "prompt_version": res.get("prompt_version"),
-                        "category": res.get("category"),
-                        "priority": res.get("priority"),
-                    },
-                )
-
-        return fetch_kanban_state()
+        return {
+            "ticket_id": ticket_id,
+            "status": "TRIAGED",
+            "processed_via": res.get("processed_via"),
+            "result": res,
+            "kanban": fetch_kanban_state(),
+        }
     finally:
         _triage_lock.release()
+
+
+@app.post("/api/tickets/{ticket_id}/triage")
+def triage_single_ticket_endpoint(ticket_id: str):
+    return _triage_single_ticket(ticket_id)
 
 
 @app.get("/api/tickets/{ticket_id}/messages")
@@ -228,6 +267,20 @@ async def create_ticket_message(ticket_id: str, msg: MessageInput):
         is_internal_note=msg.is_internal_note,
         is_ai_draft=False,
     )
+
+
+@app.post("/api/tickets/{ticket_id}/mark-sent")
+async def mark_reply_sent(ticket_id: str):
+    with get_db() as conn:
+        exists = conn.execute(
+            "SELECT 1 FROM tickets WHERE ticket_id = ?",
+            (ticket_id,),
+        ).fetchone()
+    if not exists:
+        raise HTTPException(status_code=404, detail="Ticket not found.")
+
+    _log_audit("reply_marked_sent", ticket_id, {"delivery": "manual_operator"})
+    return {"status": "ok", "action": "reply_marked_sent", "ticket_id": ticket_id}
 
 
 @app.get("/api/audit-logs")
