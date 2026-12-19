@@ -12,6 +12,25 @@ let queueMode = false;
 let queueCompleted = 0;
 let queueTotal = 0;
 
+let autoTriageState = {
+  enabled: false,
+  delay_sec: 30,
+  active_ticket_id: null,
+  started_at_ms: null,
+  paused_offline: false,
+  paused_remaining_sec: 0,
+  schedules: {},
+  server_now_ms: 0,
+  last_completed_at_ms: 0,
+  last_message: '',
+};
+let lastSeenAutoCompletedAt = 0;
+let lastSeenImapIngestedAt = 0;
+let imapNextSyncAtMs = 0;
+let imapSyncing = false;
+let serverClockOffsetMs = 0;
+let autoPollTimer = null;
+
 function escapeHtml(value) {
   return String(value ?? '')
     .replace(/&/g, '&amp;')
@@ -106,27 +125,22 @@ function toggleTheme() {
 })();
 
 async function pollAiHealth() {
-  const pill = document.getElementById('gpu-status');
+  const btn = document.getElementById('btn-ai-health');
   const dot = document.getElementById('gpu-dot');
-  const label = document.getElementById('gpu-label');
-  if (!dot || !label) return;
-  label.textContent = 'Local AI · checking';
+  if (!dot) return;
   try {
     const res = await fetch('/api/health/ai');
     const data = await res.json();
     if (data && data.ok) {
       dot.className = 'status-dot dot-online';
-      label.textContent = 'Local AI · online';
-      if (pill) pill.title = `Model: ${data.model || 'local'} (click to refresh)`;
+      if (btn) btn.title = `Online · ${data.model || 'local'} (click to refresh)`;
     } else {
       dot.className = 'status-dot dot-offline';
-      label.textContent = 'Local AI · offline';
-      if (pill) pill.title = `Offline (${data?.model || 'local'}) — click to refresh`;
+      if (btn) btn.title = `Offline · ${data?.model || 'local'} (click to refresh)`;
     }
   } catch {
     dot.className = 'status-dot dot-offline';
-    label.textContent = 'Local AI · offline';
-    if (pill) pill.title = 'Local AI offline — click to refresh';
+    if (btn) btn.title = 'AI offline (click to refresh)';
   }
 }
 
@@ -222,9 +236,10 @@ function renderTable() {
 
   if (btnTriageAll) {
     const showAll = kanbanState.unprocessed.length > 0 && activeQueue === 'unprocessed';
+    const busy = isTriaging || Boolean(autoTriageState.active_ticket_id);
     btnTriageAll.style.display = showAll ? 'inline-flex' : 'none';
-    btnTriageAll.disabled = isTriaging;
-    btnTriageAll.textContent = isTriaging ? 'Triaging...' : `Triage all (${kanbanState.unprocessed.length})`;
+    btnTriageAll.disabled = busy;
+    btnTriageAll.textContent = busy ? 'Triaging...' : `Triage all (${kanbanState.unprocessed.length})`;
   }
 
   if (!rows.length) {
@@ -244,6 +259,14 @@ function renderTable() {
     let statusHtml = escapeHtml(isUnprocessed ? 'Unprocessed' : (t.status === 'RESOLVED' ? 'Resolved' : 'Triaged'));
     if (isFlagged) {
       statusHtml = '<span class="flag-text">Injection flag</span>';
+    } else if (isUnprocessed && autoTriageState.active_ticket_id === t.ticket_id) {
+      statusHtml = '<span class="auto-triaging-text">Auto-triaging...</span>';
+    } else if (isUnprocessed && autoTriageState.enabled && autoTriageState.paused_offline) {
+      statusHtml = `<span class="offline-text">Paused (${autoTriageState.paused_remaining_sec}s)</span>`;
+    } else if (isUnprocessed && autoTriageState.enabled && autoTriageState.schedules[t.ticket_id]) {
+      const dueMs = autoTriageState.schedules[t.ticket_id];
+      const remSec = Math.max(0, Math.ceil((dueMs - (Date.now() + serverClockOffsetMs)) / 1000));
+      statusHtml = `<span class="auto-due-text" data-auto-due="${dueMs}">${remSec > 0 ? `Auto in ${remSec}s` : 'Queued...'}</span>`;
     } else if (isOffline && isUnprocessed) {
       statusHtml = '<span class="offline-text">AI offline</span>';
     }
@@ -301,11 +324,14 @@ async function renderDetail(t, reloadMessages = false) {
   const btnTriage = document.getElementById('btn-d-triage');
   const btnResolve = document.getElementById('btn-d-resolve');
 
+  const autoBusy = Boolean(autoTriageState.active_ticket_id);
   btnWork.style.display = (t.status === 'TRIAGED' && !isFlagged) ? 'inline-flex' : 'none';
   btnWork.textContent = t.is_working === 1 ? 'Pinned' : 'Pin';
   btnTriage.style.display = isUnprocessed ? 'inline-flex' : 'none';
-  btnTriage.disabled = isTriaging;
-  btnTriage.textContent = (isTriaging && activeTriagingTicketId === t.ticket_id) ? 'Triaging...' : 'Triage ticket';
+  btnTriage.disabled = isTriaging || autoBusy;
+  btnTriage.textContent = ((isTriaging && activeTriagingTicketId === t.ticket_id) || autoTriageState.active_ticket_id === t.ticket_id)
+    ? 'Triaging...'
+    : 'Triage ticket';
   btnResolve.style.display = t.status === 'TRIAGED' ? 'inline-flex' : 'none';
 
   document.getElementById('d-injection-banner').style.display = isFlagged ? 'block' : 'none';
@@ -349,6 +375,15 @@ async function renderDetail(t, reloadMessages = false) {
   }
 
   const docs = isFlagged ? [] : parseCitedDocs(t.cited_docs);
+  const isUngrounded = !isUnprocessed && !isFlagged && docs.length === 0;
+  const ungroundedEl = document.getElementById('d-ungrounded-notice');
+  if (ungroundedEl) {
+    ungroundedEl.style.display = isUngrounded ? 'block' : 'none';
+  }
+  if (isUngrounded) {
+    document.getElementById('d-draft-status').textContent = 'Best guess · no KB match';
+  }
+
   const citWrap = document.getElementById('d-citations-wrap');
   if (docs.length) {
     citWrap.style.display = 'block';
@@ -396,6 +431,88 @@ function toggleDevTools() {
   chev.classList.toggle('open', !isOpen);
   btn.setAttribute('aria-expanded', String(!isOpen));
 }
+
+const DEFAULT_DETAIL_WIDTH = 440;
+const MIN_DETAIL_WIDTH = 360;
+
+function _maxDetailWidth() {
+  return Math.max(DEFAULT_DETAIL_WIDTH, Math.min(960, Math.floor(window.innerWidth * 0.78)));
+}
+
+function applyDetailWidth(widthPx, persist = true) {
+  const pane = document.getElementById('detail-pane');
+  const resetBtn = document.getElementById('btn-d-reset-width');
+  if (!pane) return;
+
+  const clamped = Math.round(Math.max(MIN_DETAIL_WIDTH, Math.min(_maxDetailWidth(), widthPx)));
+  pane.style.setProperty('--detail-w', `${clamped}px`);
+  pane.classList.toggle('expanded', clamped > DEFAULT_DETAIL_WIDTH);
+
+  if (resetBtn) {
+    resetBtn.classList.toggle('visible', Math.abs(clamped - DEFAULT_DETAIL_WIDTH) > 4);
+  }
+  if (persist) {
+    try { localStorage.setItem('hd-detail-w', String(clamped)); } catch {}
+  }
+}
+
+function resetDetailWidth() {
+  applyDetailWidth(DEFAULT_DETAIL_WIDTH, true);
+}
+
+(function initDetailResize() {
+  const pane = document.getElementById('detail-pane');
+  const handle = document.getElementById('detail-resize-handle');
+  if (!pane || !handle) return;
+
+  try {
+    const saved = parseInt(localStorage.getItem('hd-detail-w') || '', 10);
+    if (!Number.isNaN(saved) && saved >= MIN_DETAIL_WIDTH) {
+      applyDetailWidth(saved, false);
+    }
+  } catch {}
+
+  let startX = 0;
+  let startWidth = DEFAULT_DETAIL_WIDTH;
+
+  handle.addEventListener('pointerdown', (e) => {
+    if (window.innerWidth <= 1120) return;
+    e.preventDefault();
+    startX = e.clientX;
+    startWidth = pane.getBoundingClientRect().width;
+    pane.classList.add('resizing');
+    document.body.classList.add('col-resizing');
+    if (handle.setPointerCapture) handle.setPointerCapture(e.pointerId);
+  });
+
+  handle.addEventListener('pointermove', (e) => {
+    if (!pane.classList.contains('resizing')) return;
+    const nextWidth = startWidth + (startX - e.clientX);
+    applyDetailWidth(nextWidth, false);
+  });
+
+  const finishResize = (e) => {
+    if (!pane.classList.contains('resizing')) return;
+    pane.classList.remove('resizing');
+    document.body.classList.remove('col-resizing');
+    if (handle.releasePointerCapture && e.pointerId !== undefined) {
+      try { handle.releasePointerCapture(e.pointerId); } catch {}
+    }
+    applyDetailWidth(pane.getBoundingClientRect().width, true);
+  };
+
+  handle.addEventListener('pointerup', finishResize);
+  handle.addEventListener('pointercancel', finishResize);
+  handle.addEventListener('dblclick', resetDetailWidth);
+
+  window.addEventListener('resize', () => {
+    if (window.innerWidth <= 1120) return;
+    const current = parseInt(pane.style.getPropertyValue('--detail-w') || String(DEFAULT_DETAIL_WIDTH), 10);
+    if (!Number.isNaN(current) && current > _maxDetailWidth()) {
+      applyDetailWidth(_maxDetailWidth(), false);
+    }
+  });
+})();
 
 function insertCitation(docId) {
   const draftEl = document.getElementById('inp-ai-draft');
@@ -832,6 +949,262 @@ async function submitNewTicket(e) {
 function openNewModal() { document.getElementById('modal-new').classList.add('open'); }
 function closeNewModal() { document.getElementById('modal-new').classList.remove('open'); }
 
+function closeImapModal() {
+  document.getElementById('modal-imap').classList.remove('open');
+}
+
+async function openImapModal() {
+  const token = window.prompt('Enter admin password to open IMAP settings:');
+  if (!token) return;
+
+  try {
+    const res = await fetch('/api/settings/imap', {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (res.status === 401) {
+      window.alert('Invalid admin password.');
+      return;
+    }
+    const data = await res.json();
+    adminToken = token;
+    document.getElementById('inp-imap-server').value = data.server || 'imap.zohocloud.ca';
+    document.getElementById('inp-imap-port').value = data.port || 993;
+    document.getElementById('inp-imap-user').value = data.user || '';
+    document.getElementById('inp-imap-pass').value = '';
+    document.getElementById('inp-imap-pass').placeholder = data.has_password
+      ? 'Leave blank to keep saved password'
+      : 'Enter app-specific password';
+    document.getElementById('imap-modal-status').textContent = data.configured
+      ? 'IMAP credentials configured.'
+      : 'Not configured yet.';
+    document.getElementById('modal-imap').classList.add('open');
+  } catch (err) {
+    console.error('Failed to load IMAP settings:', err);
+    window.alert('Failed to load IMAP settings.');
+  }
+}
+
+function _readImapForm() {
+  return {
+    server: document.getElementById('inp-imap-server').value.trim(),
+    port: parseInt(document.getElementById('inp-imap-port').value, 10) || 993,
+    user: document.getElementById('inp-imap-user').value.trim(),
+    password: document.getElementById('inp-imap-pass').value,
+  };
+}
+
+async function testImapSettings() {
+  const token = getAdminToken();
+  if (!token) return;
+  const statusEl = document.getElementById('imap-modal-status');
+  const btn = document.getElementById('btn-imap-test');
+  if (btn) btn.disabled = true;
+  statusEl.textContent = 'Testing connection...';
+  try {
+    const res = await fetch('/api/settings/imap/test', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify(_readImapForm()),
+    });
+    if (res.status === 401) {
+      adminToken = '';
+      statusEl.textContent = 'Invalid admin password (401).';
+      return;
+    }
+    const data = await res.json();
+    statusEl.textContent = data.ok
+      ? `Connected (${data.total} total, ${data.unseen} unread).`
+      : `Failed: ${data.error || 'Unable to connect'}`;
+  } catch (err) {
+    statusEl.textContent = 'Connection test failed.';
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function saveImapSettings(e) {
+  e.preventDefault();
+  const confirmToken = window.prompt('Re-enter admin password to save IMAP settings:');
+  if (!confirmToken) return;
+  const statusEl = document.getElementById('imap-modal-status');
+  const btn = document.getElementById('btn-imap-save');
+  if (btn) btn.disabled = true;
+  statusEl.textContent = 'Saving...';
+  try {
+    const res = await fetch('/api/settings/imap', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${confirmToken}` },
+      body: JSON.stringify(_readImapForm()),
+    });
+    if (res.status === 401) {
+      statusEl.textContent = 'Invalid admin password (401).';
+      return;
+    }
+    if (!res.ok) {
+      const errData = await res.json().catch(() => ({}));
+      statusEl.textContent = errData.detail || `Error HTTP ${res.status}`;
+      return;
+    }
+    adminToken = confirmToken;
+    document.getElementById('inp-imap-pass').value = '';
+    statusEl.textContent = 'Saved.';
+    await pollImapSyncStatus();
+    closeImapModal();
+    _stopTriageUi('IMAP settings saved.');
+  } catch (err) {
+    console.error('Failed to save IMAP settings:', err);
+    statusEl.textContent = 'Failed to save settings.';
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+function renderAutoTriageControls() {
+  const btn = document.getElementById('btn-auto-triage');
+  const dot = document.getElementById('auto-dot');
+  const label = document.getElementById('auto-label');
+  const sel = document.getElementById('sel-auto-delay');
+  if (!btn || !dot || !label) return;
+
+  btn.classList.toggle('active', autoTriageState.enabled);
+  btn.setAttribute('aria-pressed', String(autoTriageState.enabled));
+  if (sel) {
+    sel.style.display = autoTriageState.enabled ? 'inline-block' : 'none';
+    if (String(autoTriageState.delay_sec) !== sel.value) {
+      sel.value = String(autoTriageState.delay_sec);
+    }
+  }
+
+  if (!autoTriageState.enabled) {
+    dot.className = 'status-dot dot-off';
+    label.textContent = 'Auto-triage · off';
+  } else if (autoTriageState.paused_offline) {
+    dot.className = 'status-dot dot-offline';
+    label.textContent = `Auto-triage · paused`;
+  } else {
+    dot.className = 'status-dot dot-auto';
+    label.textContent = `Auto-triage · ${autoTriageState.delay_sec}s`;
+  }
+
+  if (!isTriaging) {
+    const bar = document.getElementById('triage-status-bar');
+    const textEl = document.getElementById('triage-status-text');
+    const timerEl = document.getElementById('triage-status-timer');
+    const fillEl = document.getElementById('triage-status-fill');
+    if (bar && autoTriageState.active_ticket_id) {
+      const elapsedSec = autoTriageState.started_at_ms
+        ? Math.max(0, ((Date.now() + serverClockOffsetMs) - autoTriageState.started_at_ms) / 1000).toFixed(1)
+        : '0.0';
+      bar.style.display = 'block';
+      textEl.textContent = `Auto-triaging ${autoTriageState.active_ticket_id}...`;
+      timerEl.textContent = `${elapsedSec}s`;
+      fillEl.className = 'progress-fill progress-indeterminate';
+      fillEl.style.width = '';
+    } else if (bar && textEl.textContent.startsWith('Auto-triaging ')) {
+      bar.style.display = 'none';
+    }
+  }
+}
+
+function _scheduleAutoPoll() {
+  if (autoPollTimer) {
+    clearInterval(autoPollTimer);
+    autoPollTimer = null;
+  }
+  if (autoTriageState.enabled || autoTriageState.active_ticket_id) {
+    autoPollTimer = setInterval(pollAutoTriageStatus, 2000);
+  }
+}
+
+async function pollAutoTriageStatus() {
+  try {
+    const res = await fetch('/api/auto-triage/status');
+    const data = await res.json();
+    const prevActive = autoTriageState.active_ticket_id;
+    autoTriageState = data;
+    if (data.server_now_ms) {
+      serverClockOffsetMs = data.server_now_ms - Date.now();
+    }
+    renderAutoTriageControls();
+    _scheduleAutoPoll();
+
+    if (data.last_completed_at_ms && data.last_completed_at_ms > lastSeenAutoCompletedAt) {
+      const wasInitial = lastSeenAutoCompletedAt === 0;
+      lastSeenAutoCompletedAt = data.last_completed_at_ms;
+      if (!wasInitial) {
+        await loadData();
+        if (selectedTicketId && window.kanbanTicketsMap[selectedTicketId]) {
+          const t = window.kanbanTicketsMap[selectedTicketId];
+          await loadTicketMessages(t.ticket_id, isInjectionFlagged(t));
+        }
+        if (data.last_message && !isTriaging) {
+          _stopTriageUi(data.last_message);
+        }
+      }
+    } else if (prevActive !== data.active_ticket_id || activeQueue === 'unprocessed') {
+      renderTable();
+    }
+  } catch (err) {
+    console.error('Auto-triage status poll failed:', err);
+  }
+}
+
+async function toggleAutoTriage() {
+  try {
+    const res = await fetch('/api/auto-triage/config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: !autoTriageState.enabled }),
+    });
+    autoTriageState = await res.json();
+    if (autoTriageState.server_now_ms) {
+      serverClockOffsetMs = autoTriageState.server_now_ms - Date.now();
+    }
+    renderAutoTriageControls();
+    renderTable();
+    _scheduleAutoPoll();
+  } catch (err) {
+    console.error('Failed to toggle auto-triage:', err);
+  }
+}
+
+async function changeAutoTriageDelay(val) {
+  const delaySec = parseInt(val, 10);
+  if (Number.isNaN(delaySec)) return;
+  try {
+    const res = await fetch('/api/auto-triage/config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ delay_sec: delaySec }),
+    });
+    autoTriageState = await res.json();
+    renderAutoTriageControls();
+    renderTable();
+  } catch (err) {
+    console.error('Failed to update auto-triage delay:', err);
+  }
+}
+
+setInterval(() => {
+  if (autoTriageState.enabled) {
+    document.querySelectorAll('[data-auto-due]').forEach((el) => {
+      const dueMs = parseInt(el.getAttribute('data-auto-due'), 10);
+      if (dueMs) {
+        const remSec = Math.max(0, Math.ceil((dueMs - (Date.now() + serverClockOffsetMs)) / 1000));
+        el.textContent = remSec > 0 ? `Auto in ${remSec}s` : 'Queued...';
+      }
+    });
+  }
+  if (!isTriaging && autoTriageState.active_ticket_id && autoTriageState.started_at_ms) {
+    const timerEl = document.getElementById('triage-status-timer');
+    if (timerEl) {
+      const elapsedSec = Math.max(0, ((Date.now() + serverClockOffsetMs) - autoTriageState.started_at_ms) / 1000).toFixed(1);
+      timerEl.textContent = `${elapsedSec}s`;
+    }
+  }
+  updateSyncCountdownLabel();
+}, 1000);
+
 setInterval(() => {
   document.querySelectorAll('[data-sla-created]').forEach((el) => {
     const status = el.getAttribute('data-sla-status');
@@ -846,6 +1219,77 @@ setInterval(() => {
   });
 }, 15000);
 
+function updateSyncCountdownLabel() {
+  const label = document.getElementById('sync-email-label');
+  if (!label) return;
+  if (imapSyncing) {
+    label.textContent = 'Syncing...';
+    return;
+  }
+  if (!imapNextSyncAtMs) {
+    label.textContent = 'Sync inbox';
+    return;
+  }
+  const remSec = Math.max(0, Math.ceil((imapNextSyncAtMs - (Date.now() + serverClockOffsetMs)) / 1000));
+  label.textContent = remSec > 0 ? `Sync inbox · ${remSec}s` : 'Sync inbox · due';
+}
+
+async function syncInboxNow() {
+  const btn = document.getElementById('btn-sync-email');
+  imapSyncing = true;
+  if (btn) btn.disabled = true;
+  updateSyncCountdownLabel();
+  try {
+    const res = await fetch('/api/sync-email', { method: 'POST' });
+    const data = await res.json();
+    if (data.kanban) render(data.kanban);
+    if (data.error) {
+      _stopTriageUi(data.error);
+    } else if (data.fetched > 0) {
+      _stopTriageUi(`Synced ${data.fetched} new email${data.fetched === 1 ? '' : 's'} from inbox.`);
+      setQueue('unprocessed');
+      pollAutoTriageStatus();
+    } else {
+      _stopTriageUi('Inbox up to date (0 new emails).');
+    }
+    await pollImapSyncStatus();
+  } catch (err) {
+    console.error('Manual IMAP sync failed:', err);
+  } finally {
+    imapSyncing = false;
+    if (btn) btn.disabled = false;
+    updateSyncCountdownLabel();
+  }
+}
+
+async function pollImapSyncStatus() {
+  try {
+    const res = await fetch('/api/sync-email/status');
+    const data = await res.json();
+    if (data.server_now_ms) {
+      serverClockOffsetMs = data.server_now_ms - Date.now();
+    }
+    imapNextSyncAtMs = data.configured ? (data.next_sync_at_ms || 0) : 0;
+    updateSyncCountdownLabel();
+
+    if (data.last_ingested_at_ms && data.last_ingested_at_ms > lastSeenImapIngestedAt) {
+      const wasInitial = lastSeenImapIngestedAt === 0;
+      lastSeenImapIngestedAt = data.last_ingested_at_ms;
+      if (!wasInitial) {
+        await loadData();
+        if (data.last_fetched > 0 && !isTriaging) {
+          _stopTriageUi(`Synced ${data.last_fetched} new email${data.last_fetched === 1 ? '' : 's'} from inbox.`);
+        }
+      }
+    }
+  } catch (err) {
+    console.error('IMAP status poll failed:', err);
+  }
+}
+
 setInterval(pollAiHealth, 60000);
+setInterval(pollImapSyncStatus, 10000);
 pollAiHealth();
+pollAutoTriageStatus();
+pollImapSyncStatus();
 loadData();

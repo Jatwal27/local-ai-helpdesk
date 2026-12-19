@@ -8,7 +8,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY app.py database.py models.py ai_service.py rag_service.py mcp_server.py ./
+COPY app.py database.py models.py ai_service.py auto_triage.py email_service.py rag_service.py mcp_server.py ./
 COPY kb ./kb
 COPY static ./static
 

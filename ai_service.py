@@ -124,9 +124,15 @@ def triage_ticket(ticket: dict[str, Any]) -> dict[str, Any]:
         "Put customer-facing text in draft_reply only (never claim actions were already executed)."
     )
 
+    kb_section = (
+        kb_context
+        if kb_context
+        else "None — no internal SOP or documentation matched this ticket. Provide a cautious best-guess remediation based on general IT practices and do not invent internal SOPs or asset IDs."
+    )
+
     # XML delimiters isolate untrusted ticket content from system instructions and KB excerpts.
     user_prompt = (
-        f"Relevant KB excerpts:\n{kb_context or 'None'}\n\n"
+        f"Relevant KB excerpts:\n{kb_section}\n\n"
         f"<ticket_data>\n"
         f"ticket_id: {ticket_id}\n"
         f"subject: {clean_subject}\n"

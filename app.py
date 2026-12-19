@@ -1,16 +1,20 @@
+from contextlib import asynccontextmanager
 import os
 import secrets
 import sys
 import threading
 from typing import Optional
 
-from dotenv import load_dotenv
+from dotenv import load_dotenv, set_key
 from fastapi import Depends, FastAPI, HTTPException
 from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
 
 from ai_service import check_ai_health, triage_ticket
+from auto_triage import AutoTriageWorker
+from email_service import ImapSyncWorker, get_imap_settings, test_imap_connection
 import rag_service
 from database import (
     add_unprocessed_ticket,
@@ -38,12 +42,57 @@ if sys.platform == "win32":
 load_dotenv()
 init_db()
 
-app = FastAPI(title="Help Desk v2 API")
-app.mount("/static", StaticFiles(directory="static"), name="static")
+
+class AutoTriageConfig(BaseModel):
+    enabled: Optional[bool] = None
+    delay_sec: Optional[int] = None
+
+
+class ImapSettingsInput(BaseModel):
+    server: str
+    port: int = 993
+    user: str
+    password: Optional[str] = None
+
 
 _bearer = HTTPBearer(auto_error=False)
 # Prevents concurrent requests from queuing duplicate local GPU jobs.
 _triage_lock = threading.Lock()
+
+
+def _run_auto_triage(ticket_id: str) -> dict:
+    return _execute_triage(ticket_id, trigger="auto")
+
+
+def _ingest_imap_emails(emails: list[dict]):
+    for item in emails:
+        add_unprocessed_ticket(
+            submitter_email=item["submitter"],
+            subject=item["subject"],
+            body=item["body"],
+            name=item.get("submitter_name") or "Email Submitter",
+            dept="Inbound Email",
+        )
+    log_audit("imap_synced", None, {"fetched": len(emails)})
+
+
+auto_triage_worker = AutoTriageWorker(triage_fn=_run_auto_triage)
+imap_sync_worker = ImapSyncWorker(ingest_fn=_ingest_imap_emails)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    auto_triage_worker.start()
+    imap_sync_worker.start()
+    try:
+        yield
+    finally:
+        imap_sync_worker.stop()
+        auto_triage_worker.stop()
+
+
+app = FastAPI(title="Help Desk v2 API", lifespan=lifespan)
+app.mount("/static", StaticFiles(directory="static"), name="static")
 
 
 def require_admin(credentials: Optional[HTTPAuthorizationCredentials] = Depends(_bearer)):
@@ -84,8 +133,7 @@ async def create_ticket(ticket: TicketInput):
     )
 
 
-@app.post("/api/tickets/{ticket_id}/triage")
-def triage_single_ticket(ticket_id: str):
+def _execute_triage(ticket_id: str, trigger: str = "manual") -> dict:
     if not _triage_lock.acquire(blocking=False):
         raise HTTPException(status_code=409, detail="Triage already in progress.")
 
@@ -109,6 +157,7 @@ def triage_single_ticket(ticket_id: str):
                 "ai_triage_offline",
                 ticket_id,
                 {
+                    "trigger": trigger,
                     "processed_via": "offline_fallback",
                     "model_name": res.get("model_name"),
                     "prompt_version": res.get("prompt_version"),
@@ -147,13 +196,14 @@ def triage_single_ticket(ticket_id: str):
             )
 
         if res.get("cited_docs"):
-            log_audit("mcp_read", ticket_id, {"cited_docs": res["cited_docs"]})
+            log_audit("mcp_read", ticket_id, {"cited_docs": res["cited_docs"], "trigger": trigger})
 
         if res.get("injection_flag"):
             log_audit(
                 "injection_flagged",
                 ticket_id,
                 {
+                    "trigger": trigger,
                     "processed_via": res.get("processed_via"),
                     "model_name": res.get("model_name"),
                     "prompt_version": res.get("prompt_version"),
@@ -164,6 +214,7 @@ def triage_single_ticket(ticket_id: str):
                 "ai_triage_completed",
                 ticket_id,
                 {
+                    "trigger": trigger,
                     "processed_via": res.get("processed_via"),
                     "model_name": res.get("model_name"),
                     "prompt_version": res.get("prompt_version"),
@@ -181,6 +232,77 @@ def triage_single_ticket(ticket_id: str):
         }
     finally:
         _triage_lock.release()
+
+
+@app.post("/api/tickets/{ticket_id}/triage")
+def triage_single_ticket(ticket_id: str):
+    return _execute_triage(ticket_id, trigger="manual")
+
+
+@app.get("/api/auto-triage/status")
+async def get_auto_triage_status():
+    return auto_triage_worker.status()
+
+
+@app.post("/api/auto-triage/config")
+async def set_auto_triage_config(cfg: AutoTriageConfig):
+    return auto_triage_worker.configure(enabled=cfg.enabled, delay_sec=cfg.delay_sec)
+
+
+@app.get("/api/sync-email/status")
+async def get_sync_email_status():
+    return imap_sync_worker.status()
+
+
+@app.post("/api/sync-email")
+def sync_email_endpoint():
+    fetched, error_msg = imap_sync_worker.sync_once()
+    return {
+        "status": "error" if error_msg else "ok",
+        "error": error_msg,
+        "fetched": fetched,
+        "kanban": fetch_kanban_state(),
+    }
+
+
+@app.get("/api/settings/imap")
+async def read_imap_settings(_: None = Depends(require_admin)):
+    return get_imap_settings()
+
+
+@app.post("/api/settings/imap")
+async def save_imap_settings(cfg: ImapSettingsInput, _: None = Depends(require_admin)):
+    server = cfg.server.strip()
+    user = cfg.user.strip()
+    port = str(int(cfg.port))
+    if not server or not user:
+        raise HTTPException(status_code=400, detail="IMAP server and email are required.")
+
+    env_path = ".env"
+    if not os.path.exists(env_path):
+        open(env_path, "a", encoding="utf-8").close()
+
+    set_key(env_path, "IMAP_SERVER", server)
+    set_key(env_path, "IMAP_PORT", port)
+    set_key(env_path, "IMAP_USER", user)
+    os.environ["IMAP_SERVER"] = server
+    os.environ["IMAP_PORT"] = port
+    os.environ["IMAP_USER"] = user
+
+    if cfg.password and cfg.password.strip():
+        pwd = cfg.password.strip()
+        set_key(env_path, "IMAP_PASSWORD", pwd)
+        os.environ["IMAP_PASSWORD"] = pwd
+
+    imap_sync_worker.consecutive_errors = 0
+    imap_sync_worker.last_error = None
+    log_audit("imap_settings_updated", None, {"server": server, "port": int(port), "user": user})
+    return get_imap_settings()
+
+
+@app.post("/api/settings/imap/test")
+def test_imap_settings_endpoint(cfg: ImapSettingsInput, _: None = Depends(require_admin)):
+    return test_imap_connection(cfg.server, cfg.port, cfg.user, cfg.password)
 
 
 @app.get("/api/tickets/{ticket_id}/messages")

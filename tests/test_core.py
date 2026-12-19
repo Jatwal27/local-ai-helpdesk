@@ -6,7 +6,9 @@ from unittest.mock import patch
 
 import ai_service
 import app as app_mod
+from auto_triage import AutoTriageWorker
 import database
+from email_service import ImapSyncWorker
 import mcp_server
 import rag_service
 
@@ -85,6 +87,63 @@ class CoreHelpDeskTests(unittest.TestCase):
         after = asyncio.run(app_mod.clear_column_endpoint("INJECTION", None))
         remaining_ids = [t["ticket_id"] for t in after["triaged"]]
         self.assertEqual(remaining_ids, [t_clean])
+
+    def test_auto_triage_worker_schedules_and_backs_off_offline(self):
+        s = database.add_unprocessed_ticket("u@co.com", "VPN drops", "MFA loop.")
+        tid = s["unprocessed"][0]["ticket_id"]
+
+        calls = []
+
+        def fake_triage(ticket_id):
+            calls.append(ticket_id)
+            return {"ticket_id": ticket_id, "processed_via": "offline_fallback", "status": "UNPROCESSED"}
+
+        worker = AutoTriageWorker(triage_fn=fake_triage, delay_sec=15)
+        st = worker.configure(enabled=True)
+        self.assertTrue(st["enabled"])
+        self.assertIn(tid, st["schedules"])
+
+        # Not due yet -> does not fire prematurely
+        self.assertIsNone(worker.step_once())
+        self.assertEqual(calls, [])
+
+        # Fast-forward ticket due time -> fires once and enters 60s offline backoff
+        worker.schedules[tid] = 0
+        res = worker.step_once()
+        self.assertIsNotNone(res)
+        self.assertEqual(calls, [tid])
+        self.assertTrue(worker.status()["paused_offline"])
+        # Next tick during backoff is skipped
+        self.assertIsNone(worker.step_once())
+        self.assertEqual(calls, [tid])
+
+    def test_imap_sync_worker_ingests_and_backs_off_on_error(self):
+        fake_emails = [
+            {"submitter_name": "Jane", "submitter": "jane@co.com", "subject": "Laptop issue", "body": "Won't boot."}
+        ]
+        ingested = []
+
+        worker = ImapSyncWorker(
+            ingest_fn=lambda items: ingested.extend(items),
+            fetch_fn=lambda: (fake_emails, None),
+            interval_sec=180,
+        )
+        fetched, err = worker.sync_once()
+        self.assertIsNone(err)
+        self.assertEqual(fetched, 1)
+        self.assertEqual(len(ingested), 1)
+        self.assertEqual(worker.consecutive_errors, 0)
+
+        err_worker = ImapSyncWorker(
+            ingest_fn=lambda items: None,
+            fetch_fn=lambda: ([], "IMAP timeout"),
+            interval_sec=60,
+        )
+        fetched2, err2 = err_worker.sync_once()
+        self.assertEqual(fetched2, 0)
+        self.assertEqual(err2, "IMAP timeout")
+        self.assertEqual(err_worker.consecutive_errors, 1)
+        self.assertGreaterEqual(err_worker._next_wait_seconds(), 120)
 
 
 if __name__ == "__main__":

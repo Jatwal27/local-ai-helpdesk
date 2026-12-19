@@ -4,7 +4,7 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Help Desk</title>
-    <link rel="stylesheet" href="/static/styles.css" />
+    <link rel="stylesheet" href="/static/styles.css?v=6" />
   </head>
 
   <body>
@@ -12,18 +12,56 @@
     <header class="topbar">
       <div class="topbar-left">
         <span class="wordmark">Help Desk</span>
+        <div class="auto-triage-control">
+          <button
+            type="button"
+            class="ai-status auto-toggle"
+            id="btn-auto-triage"
+            onclick="toggleAutoTriage()"
+            title="Toggle automatic background triage for unprocessed tickets"
+            aria-pressed="false"
+          >
+            <span class="status-dot dot-off" id="auto-dot"></span>
+            <span id="auto-label">Auto-triage · off</span>
+          </button>
+          <select
+            id="sel-auto-delay"
+            class="delay-select"
+            onchange="changeAutoTriageDelay(this.value)"
+            title="Per-ticket wait time before auto-triage"
+            aria-label="Auto-triage delay"
+            style="display: none"
+          >
+            <option value="15">15s</option>
+            <option value="30" selected>30s</option>
+            <option value="60">60s</option>
+            <option value="120">2m</option>
+          </select>
+        </div>
+      </div>
+      <div class="topbar-right">
         <button
           type="button"
           class="ai-status"
-          id="gpu-status"
-          onclick="pollAiHealth()"
-          title="Click to refresh local AI status"
+          id="btn-sync-email"
+          onclick="syncInboxNow()"
+          title="Pull unread emails from IMAP inbox now"
         >
-          <span class="status-dot dot-offline" id="gpu-dot"></span>
-          <span id="gpu-label">Local AI · checking</span>
+          <svg
+            width="14"
+            height="14"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.8"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          >
+            <path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z" />
+            <polyline points="22,6 12,13 2,6" />
+          </svg>
+          <span id="sync-email-label">Sync inbox · 60s</span>
         </button>
-      </div>
-      <div class="topbar-right">
         <button
           type="button"
           class="icon-btn"
@@ -188,7 +226,29 @@
               <span>Activity log</span>
             </span>
           </button>
-          <button type="button" class="nav-item" onclick="pollAiHealth()">
+          <button type="button" class="nav-item" onclick="openImapModal()">
+            <span class="nav-item-left">
+              <svg
+                width="16"
+                height="16"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.75"
+              >
+                <path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z" />
+                <polyline points="22,6 12,13 2,6" />
+              </svg>
+              <span>IMAP settings</span>
+            </span>
+          </button>
+          <button
+            type="button"
+            class="nav-item"
+            id="btn-ai-health"
+            onclick="pollAiHealth()"
+            title="Click to refresh AI health"
+          >
             <span class="nav-item-left">
               <svg
                 width="16"
@@ -200,8 +260,9 @@
               >
                 <polyline points="22 12 18 12 15 21 9 3 6 12 2 12" />
               </svg>
-              <span>Refresh AI health</span>
+              <span>AI health</span>
             </span>
+            <span class="status-dot dot-offline" id="gpu-dot"></span>
           </button>
           <button type="button" class="nav-item" onclick="clearActiveQueue()">
             <span class="nav-item-left">
@@ -360,6 +421,34 @@
 
       <!-- Right Detail Panel -->
       <aside class="detail-pane" id="detail-pane">
+        <div
+          class="detail-resize-handle"
+          id="detail-resize-handle"
+          title="Drag to resize · Double-click to reset"
+          aria-label="Resize detail panel"
+        ></div>
+        <button
+          type="button"
+          class="reset-width-tab"
+          id="btn-d-reset-width"
+          onclick="resetDetailWidth()"
+          title="Reset panel width (440px)"
+          aria-label="Reset panel width"
+        >
+          <svg
+            width="13"
+            height="13"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          >
+            <polyline points="1 4 1 10 7 10" />
+            <path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10" />
+          </svg>
+        </button>
         <div class="detail-empty" id="detail-empty">
           Select a ticket to inspect its triage details, draft reply, and
           internal notes.
@@ -473,6 +562,15 @@
                     <div class="confidence-fill" id="d-confidence-fill"></div>
                   </div>
                 </div>
+              </div>
+              <div
+                id="d-ungrounded-notice"
+                class="ungrounded-banner"
+                style="display: none"
+              >
+                <strong>Best guess (not from documentation):</strong> No matching
+                KB runbook was found for this ticket. Verify remediation steps
+                and draft reply before sending.
               </div>
               <div
                 class="field-block"
@@ -699,6 +797,88 @@
       </div>
     </div>
 
-    <script src="/static/app.js"></script>
+    <!-- IMAP Settings Modal -->
+    <div class="modal-backdrop" id="modal-imap">
+      <div class="modal-content">
+        <div class="modal-head">
+          <h3>IMAP settings</h3>
+          <button
+            type="button"
+            class="icon-btn"
+            onclick="closeImapModal()"
+            aria-label="Close"
+          >
+            &times;
+          </button>
+        </div>
+        <form onsubmit="saveImapSettings(event)">
+          <div class="form-group">
+            <label class="form-label" for="inp-imap-server">IMAP server</label>
+            <input
+              type="text"
+              id="inp-imap-server"
+              class="form-control"
+              placeholder="imap.zohocloud.ca"
+              required
+            />
+          </div>
+          <div class="form-group">
+            <label class="form-label" for="inp-imap-port">Port (SSL)</label>
+            <input
+              type="number"
+              id="inp-imap-port"
+              class="form-control"
+              value="993"
+              min="1"
+              max="65535"
+              required
+            />
+          </div>
+          <div class="form-group">
+            <label class="form-label" for="inp-imap-user">Email / username</label>
+            <input
+              type="email"
+              id="inp-imap-user"
+              class="form-control"
+              placeholder="support@company.com"
+              required
+            />
+          </div>
+          <div class="form-group">
+            <label class="form-label" for="inp-imap-pass">App-specific password</label>
+            <input
+              type="password"
+              id="inp-imap-pass"
+              class="form-control"
+              placeholder="Enter password..."
+              autocomplete="new-password"
+            />
+          </div>
+          <div id="imap-modal-status" class="section-meta" style="min-height: 18px; margin-bottom: 6px"></div>
+          <div class="modal-actions">
+            <button
+              type="button"
+              class="btn btn-secondary"
+              id="btn-imap-test"
+              onclick="testImapSettings()"
+            >
+              Test connection
+            </button>
+            <button
+              type="button"
+              class="btn btn-secondary"
+              onclick="closeImapModal()"
+            >
+              Cancel
+            </button>
+            <button type="submit" class="btn btn-primary" id="btn-imap-save">
+              Save
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <script src="/static/app.js?v=6"></script>
   </body>
 </html>
